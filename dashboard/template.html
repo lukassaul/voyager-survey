@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Voyager Survey Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js"></script>
+<style>
+  :root { --bg:#0e1116; --panel:#161b22; --ink:#e6edf3; --mute:#8b949e; --v1:#58a6ff; --v2:#f0883e; --line:#30363d; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:18px 24px 6px; }
+  h1 { margin:0; font-size:20px; letter-spacing:.02em; }
+  header p { margin:4px 0 0; color:var(--mute); }
+  nav { display:flex; gap:4px; padding:10px 24px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  nav button { background:none; border:1px solid transparent; color:var(--mute); padding:6px 12px; border-radius:6px; cursor:pointer; font:inherit; }
+  nav button.on { color:var(--ink); border-color:var(--line); background:var(--panel); }
+  section { display:none; padding:16px 24px; }
+  section.on { display:block; }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-bottom:10px; color:var(--mute); }
+  select, input { background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; }
+  .plot { background:var(--panel); border:1px solid var(--line); border-radius:8px; height:520px; }
+  .plot.short { height:380px; }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--mute); font-weight:500; position:sticky; top:0; background:var(--bg); }
+  .tablewrap { max-height:520px; overflow:auto; border:1px solid var(--line); border-radius:8px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:14px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+  .card b { display:block; font-size:22px; font-weight:600; }
+  .card span { color:var(--mute); font-size:12px; }
+  .v1 { color:var(--v1); } .v2 { color:var(--v2); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Voyager 1 &amp; 2 — full-mission survey</h1>
+  <p>Daily means from CDAWeb (COHOWeb merged MAG / PLS / LECP / CRS), 1977 onward. Dashed lines: termination shock and heliopause crossings.</p>
+</header>
+<nav id="nav"></nav>
+
+<section id="overview">
+  <div class="cards" id="cards"></div>
+  <div class="row">
+    Variable <select id="ovVar"></select>
+    x-axis <select id="ovX"><option value="t">time</option><option value="r">heliocentric distance</option></select>
+    <label><input type="checkbox" id="ovLog" checked> log y</label>
+    smoothing (days) <input id="ovSm" type="number" value="1" min="1" max="365" style="width:70px">
+  </div>
+  <div class="plot" id="ovPlot"></div>
+</section>
+
+<section id="stack">
+  <div class="row">Spacecraft <select id="stSc"><option>1</option><option>2</option></select>
+    zoom to <select id="stZoom"><option value="all">full mission</option><option value="termination_shock">termination shock ±2 yr</option><option value="heliopause">heliopause ±2 yr</option></select></div>
+  <div class="plot" id="stPlot" style="height:820px"></div>
+</section>
+
+<section id="periods">
+  <div class="row">Top Lomb–Scargle peaks per variable and regime; dotted line in the figure = 99% shuffled-surrogate threshold.
+    Show <select id="pSig"><option value="all">all peaks</option><option value="sig">significant only</option></select></div>
+  <div class="plot short" id="pPlot"></div>
+  <div class="tablewrap" style="margin-top:12px"><table id="pTable"></table></div>
+</section>
+
+<section id="events">
+  <div class="row">Blind step candidates (abrupt level changes in log daily values) and Forbush-like GCR drops.</div>
+  <div class="plot short" id="evPlot"></div>
+  <div class="tablewrap" style="margin-top:12px"><table id="evTable"></table></div>
+</section>
+
+<section id="regimes">
+  <div class="tablewrap"><table id="rgTable"></table></div>
+</section>
+
+<section id="anoms">
+  <div class="row">Daily values with |robust z| &gt; 8 (81-day median/MAD window). Filter <input id="anF" placeholder="variable contains…"></div>
+  <div class="tablewrap"><table id="anTable"></table></div>
+</section>
+
+<script>
+const P = /*__PAYLOAD__*/null;
+const C = {1:getComputedStyle(document.documentElement).getPropertyValue('--v1').trim(),
+           2:getComputedStyle(document.documentElement).getPropertyValue('--v2').trim()};
+const LAY = {paper_bgcolor:'rgba(0,0,0,0)', plot_bgcolor:'rgba(0,0,0,0)', font:{color:'#e6edf3', size:12},
+             margin:{l:60,r:20,t:30,b:45}, xaxis:{gridcolor:'#30363d'}, yaxis:{gridcolor:'#30363d'}, legend:{orientation:'h'}};
+const CFG = {responsive:true, displaylogo:false};
+const tabs = [['overview','Overview'],['stack','Stacked panels'],['periods','Periodicities'],['events','Events & boundaries'],['regimes','Regime statistics'],['anoms','Anomalies']];
+const nav = document.getElementById('nav');
+tabs.forEach(([id,label],i)=>{ const b=document.createElement('button'); b.textContent=label; b.onclick=()=>show(id); b.dataset.id=id; nav.appendChild(b); });
+const drawn = {};
+function show(id){ document.querySelectorAll('section').forEach(s=>s.classList.toggle('on', s.id===id));
+  nav.querySelectorAll('button').forEach(b=>b.classList.toggle('on', b.dataset.id===id));
+  if(!drawn[id]){ ({overview:drawOv, stack:drawStack, periods:drawP, events:drawEv, regimes:drawRg, anoms:drawAn})[id](); drawn[id]=1; }
+  window.dispatchEvent(new Event('resize')); }
+
+function smooth(a, w){ if(w<=1) return a; const o=new Array(a.length).fill(null); let s=0,n=0; const q=[];
+  for(let i=0;i<a.length;i++){ q.push(a[i]); if(a[i]!=null){s+=a[i];n++;} if(q.length>w){const x=q.shift(); if(x!=null){s-=x;n--;}} o[i]= n>w/3? s/n : null; } return o; }
+function crossingShapes(sc){ const sh=[]; const cs = sc? {[sc]:P.crossings[sc]} : P.crossings;
+  for(const s in cs) for(const k in cs[s]) sh.push({type:'line', xref:'x', yref:'paper', x0:cs[s][k][0], x1:cs[s][k][0], y0:0, y1:1, line:{color:C[s], dash:'dash', width:1}});
+  return sh; }
+function table(el, rows, cols){ if(!rows.length){ el.innerHTML='<tr><td>No rows yet — run scripts/03_analyze.py on real data.</td></tr>'; return; }
+  cols = cols || Object.keys(rows[0]);
+  el.innerHTML = '<tr>'+cols.map(c=>`<th>${c}</th>`).join('')+'</tr>' + rows.map(r=>'<tr>'+cols.map(c=>{let v=r[c]; if(typeof v==='number') v=Math.abs(v)>1e4||Math.abs(v)<1e-3&&v!==0? v.toExponential(3): +v.toFixed(3); return `<td>${v??''}</td>`;}).join('')+'</tr>').join(''); }
+
+// ---- overview
+function drawOv(){
+  const vs = P.vars.filter(v=>P.data[1][v]&&P.data[1][v].length);
+  const sel = document.getElementById('ovVar'); sel.innerHTML = vs.map(v=>`<option>${v}</option>`).join(''); sel.value = vs.includes('CRS_high')?'CRS_high':vs[0];
+  const s = P.summary || {}; const cards=[];
+  for(const sc of [1,2]) for(const k in P.crossings[sc]) cards.push([`V${sc} ${k.replace('_',' ')}`, `${P.crossings[sc][k][1]} AU`, P.crossings[sc][k][0], sc]);
+  if(s.radial_fits && s.radial_fits.ABS_B_v2) cards.push(['V2 |B| ∝ r^k (supersonic)', `k = ${s.radial_fits.ABS_B_v2.k.toFixed(2)}`, 'fit beyond 1.5 AU', 2]);
+  if(s.v1v2_xcorr && s.v1v2_xcorr.CRS_high) cards.push(['V1↔V2 GCR best lag', `${s.v1v2_xcorr.CRS_high.best_lag_days} d`, `r = ${s.v1v2_xcorr.CRS_high.r.toFixed(2)}`, 1]);
+  document.getElementById('cards').innerHTML = cards.map(c=>`<div class="card"><span class="v${c[3]}">${c[0]}</span><b>${c[1]}</b><span>${c[2]}</span></div>`).join('');
+  ['ovVar','ovX','ovLog','ovSm'].forEach(id=>document.getElementById(id).onchange=plotOv); plotOv(); }
+function plotOv(){ const v=ovVar.value, xm=ovX.value, lg=ovLog.checked, w=+ovSm.value;
+  const tr=[1,2].map(sc=>({x: xm==='t'? P.data[sc].t : P.data[sc].heliocentricDistance, y: smooth(P.data[sc][v]||[], w), name:`Voyager ${sc}`, mode:'lines', line:{color:C[sc], width:1}, type:'scattergl'}));
+  Plotly.react('ovPlot', tr, {...LAY, yaxis:{...LAY.yaxis, type: lg?'log':'linear', title:v}, xaxis:{...LAY.xaxis, title: xm==='t'?'':'r (AU)'}, shapes: xm==='t'? crossingShapes():[]}, CFG); }
+
+// ---- stacked
+function drawStack(){ stSc.onchange=stZoom.onchange=plotStack; plotStack(); }
+function plotStack(){ const sc=+stSc.value, z=stZoom.value, d=P.data[sc];
+  const vs=['ABS_B','V','protonDensity','protonTemp','CRS_low','CRS_high'].filter(v=>d[v]&&d[v].some(x=>x!=null));
+  const tr=vs.map((v,i)=>({x:d.t, y:smooth(d[v],3), name:v, xaxis:'x', yaxis:'y'+(i?i+1:''), mode:'lines', line:{width:1, color:C[sc]}, type:'scattergl'}));
+  const lay={...LAY, showlegend:false, grid:{rows:vs.length, columns:1, shared_xaxes:true}, shapes:crossingShapes(sc), height:820};
+  vs.forEach((v,i)=>lay['yaxis'+(i?i+1:'')]={title:{text:v,font:{size:10}}, type:'log', gridcolor:'#30363d'});
+  if(z!=='all'){ const t=new Date(P.crossings[sc][z][0]); const a=new Date(t); a.setFullYear(t.getFullYear()-2); const b=new Date(t); b.setFullYear(t.getFullYear()+2); lay.xaxis={...LAY.xaxis, range:[a,b]}; }
+  Plotly.react('stPlot', tr, lay, CFG); }
+
+// ---- periods
+function drawP(){ pSig.onchange=plotP; plotP(); }
+function plotP(){ let r=P.periods; if(pSig.value==='sig') r=r.filter(x=>x.significant===true||x.significant==='True');
+  const tr=[1,2].map(sc=>{const q=r.filter(x=>x.sc==sc); return {x:q.map(x=>x.period_days), y:q.map(x=>x.var+' · '+x.regime), text:q.map(x=>`power ${(+x.power).toFixed(3)}`), mode:'markers', name:`V${sc}`, marker:{color:C[sc], size:q.map(x=>6+20*Math.min(1,x.power/(x.thr99||1)/3))}, type:'scatter'};});
+  const sh=[26,13,475,4018].map(p=>({type:'line', x0:p, x1:p, yref:'paper', y0:0, y1:1, line:{color:'#8b949e', width:.6, dash:'dot'}}));
+  Plotly.react('pPlot', tr, {...LAY, xaxis:{...LAY.xaxis, type:'log', title:'period (days)  — dotted: 26 d, 13 d, 1.3 yr, 11 yr'}, margin:{...LAY.margin, l:200}, shapes:sh}, CFG);
+  table(pTable, r, ['sc','regime','var','period_days','power','thr99','significant']); }
+
+// ---- events
+function drawEv(){ const st=P.steps;
+  const tr=[1,2].map(sc=>{const q=st.filter(x=>x.sc==sc); return {x:q.map(x=>x.time), y:q.map(x=>x.var), mode:'markers', name:`V${sc} steps`, marker:{color:C[sc], size:q.map(x=>Math.min(24,4+Math.abs(x.score)/2)), symbol:q.map(x=>x.step>0?'triangle-up':'triangle-down')}, text:q.map(x=>`score ${(+x.score).toFixed(1)}, ratio ${(+x.ratio).toFixed(2)}`), type:'scatter'};});
+  [1,2].forEach(sc=>{const q=P.forbush.filter(x=>x.sc==sc); tr.push({x:q.map(x=>x.onset), y:q.map(()=> 'GCR drop'), mode:'markers', name:`V${sc} Forbush-like`, marker:{color:C[sc], symbol:'x', size:7}, type:'scatter'});});
+  Plotly.react('evPlot', tr, {...LAY, shapes:crossingShapes(), margin:{...LAY.margin, l:120}}, CFG);
+  table(evTable, st.slice().sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)), ['sc','var','time','score','ratio','before','after']); }
+
+function drawRg(){ table(rgTable, P.regime, ['sc','regime','var','n','median','q05','q95','mean','std']); }
+function drawAn(){ const f=()=>table(anTable, P.anomalies.filter(r=>!anF.value||String(r.var).includes(anF.value)), ['sc','var','time','z','value']); anF.oninput=f; f(); }
+show('overview');
+</script>
+</body>
+</html>
